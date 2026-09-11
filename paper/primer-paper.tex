@@ -1,0 +1,585 @@
+\documentclass[11pt]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[a4paper,margin=26mm]{geometry}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{tabularx}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{fancyhdr}
+\usepackage{hyperref}
+
+\definecolor{primerblue}{HTML}{2455A4}
+\definecolor{codebg}{HTML}{F4F6F8}
+\definecolor{codegray}{HTML}{4D5966}
+\definecolor{codegreen}{HTML}{1F6B45}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=primerblue,
+  citecolor=primerblue,
+  urlcolor=primerblue,
+  pdftitle={Primer: Engineering a Cache-Aware, Bit-Packed Segmented Sieve of Eratosthenes in Safe Rust},
+  pdfauthor={Claudia G. Petersen},
+  pdfsubject={Software and algorithm note on the primer-sieve Rust crate},
+  pdfkeywords={prime sieve, segmented sieve, Eratosthenes, Rust, cache locality, bit packing}
+}
+
+\lstdefinelanguage{Rust}{
+  morekeywords={as,break,const,continue,crate,else,enum,extern,false,fn,for,if,impl,in,let,loop,match,mod,move,mut,pub,ref,return,self,Self,static,struct,super,trait,true,type,unsafe,use,where,while,async,await,dyn},
+  sensitive=true,
+  morecomment=[l]{//},
+  morecomment=[s]{/*}{*/},
+  morestring=[b]"
+}
+
+\lstset{
+  language=Rust,
+  basicstyle=\ttfamily\small,
+  keywordstyle=\color{primerblue}\bfseries,
+  commentstyle=\color{codegreen},
+  stringstyle=\color{codegray},
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{black!15},
+  framesep=6pt,
+  xleftmargin=6pt,
+  xrightmargin=6pt,
+  columns=fullflexible,
+  keepspaces=true,
+  showstringspaces=false,
+  breaklines=true,
+  tabsize=4
+}
+
+\newtheorem{lemma}{Lemma}
+\newtheorem{theorem}{Theorem}
+\newcommand{\Primer}{\textsc{Primer}}
+\newcommand{\bigO}{\mathcal{O}}
+
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small \Primer{} v0.3.0}
+\fancyhead[R]{\small Claudia G. Petersen}
+\fancyfoot[C]{\thepage}
+\renewcommand{\headrulewidth}{0.4pt}
+
+\title{\textbf{Primer: Engineering a Cache-Aware, Bit-Packed\\Segmented Sieve of Eratosthenes in Safe Rust}}
+\author{Claudia G. Petersen\\
+  \small Independent software developer\\
+  \small \href{mailto:primer@whispr.dev}{\texttt{primer@whispr.dev}}}
+\date{September 2026}
+
+\begin{document}
+
+\maketitle
+
+\begin{abstract}
+\Primer{} is a zero-dependency Rust library and command-line program for enumerating
+all primes not exceeding an inclusive 64-bit bound. Its implementation combines
+three classical ideas: the Sieve of Eratosthenes, omission of even candidates, and
+segmentation of the sieve table. The resulting active table is a reusable 32 KiB
+array in which one bit represents one odd integer. This paper develops the index
+arithmetic behind that representation, describes how each segment is crossed off,
+gives a correctness argument, and separates the fixed segment cost from the memory
+required by bootstrap primes and the returned output vector. It also examines the
+Rust engineering of release 0.3.0: overflow-aware integer square roots, word-level
+set-bit extraction, a small public API, a practical CLI, safe-code enforcement, and
+cross-platform release checks. The purpose is not to claim a new prime-sieving
+complexity bound, but to present a compact, auditable implementation in which the
+mathematics maps directly onto conventional safe Rust.
+\end{abstract}
+
+\noindent\textbf{Keywords:} prime enumeration; Sieve of Eratosthenes; segmented
+sieve; bit packing; memory locality; Rust
+
+\section{Introduction}
+
+The Sieve of Eratosthenes is one of the oldest algorithms still used in practical
+computing. Given an upper bound $N$, it begins with a table of candidates and
+crosses out multiples of each prime $p \leq \sqrt{N}$. The survivors are exactly
+the primes. In a unit-cost random-access model, the familiar implementation takes
+$\bigO(N\log\log N)$ marking work, but a flat table covering the entire interval can
+be a poor match for a finite memory hierarchy. Segmenting the interval retains the
+classical marking rule while limiting the active table to a reusable window
+\cite{bays1977,sorenson1990}. Cache-conscious variants exploit precisely this
+locality, often in combination with an odd-only bit table \cite{jarai2011}.
+
+\Primer{} applies these ideas in a deliberately small Rust crate. Version 0.3.0 is
+published as the Cargo package \texttt{primer-sieve}; both its library crate and
+its executable are named \texttt{primer}. The public library function
+\texttt{sieve\_primes(N)} returns a sorted \texttt{Vec<u64>} containing every prime
+at most $N$. The canonical release contains no runtime dependencies and forbids
+\texttt{unsafe} code \cite{primer030,cratesio}.
+
+The design aims are modest and concrete:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item represent only odd candidates and pack them at one bit each;
+  \item reuse a 32 KiB segment rather than allocate a sieve table proportional to
+        the complete interval;
+  \item make the mapping between number theory and machine representation explicit;
+  \item scan surviving bits by machine words;
+  \item provide a conventional, documented Rust library and CLI; and
+  \item make memory claims precisely, including the non-segment allocations.
+\end{itemize}
+
+This is a software and algorithm note rather than a benchmark report. The fixed
+segment is designed to encourage locality, but actual cache residency and execution
+time depend on the processor, compiler, target features, operating system, and
+input. No timing result is inferred merely from the segment size.
+
+\section{Mathematical foundation}
+
+\subsection{Why crossing off through the square root is sufficient}
+
+Every composite integer $c$ has a prime divisor no greater than $\sqrt{c}$. If all
+multiples of primes $p \leq \sqrt{N}$ are removed from the interval $[2,N]$, then
+every composite in that interval is removed. For a given prime $p$, marking can
+start at $p^2$: any smaller composite multiple $kp$ has $k<p$ and was already
+encountered through a smaller prime factor.
+
+The direct sieve stores a flag for every candidate. A segmented sieve first finds
+the base primes through $\lfloor\sqrt{N}\rfloor$, then applies those primes to
+successive subintervals. Bays and Hudson gave an early systematic treatment of
+segmented forms of the sieve \cite{bays1977}; Sorenson surveys their algorithmic
+context \cite{sorenson1990}.
+
+\subsection{Odd-only half-indices}
+
+After emitting 2 separately, no even candidate need be represented. Associate the
+nonnegative half-index $i$ with the odd integer
+\begin{equation}
+  n(i)=2i+1,
+  \qquad
+  i(n)=\frac{n-1}{2}\quad\text{for odd }n.
+  \label{eq:mapping}
+\end{equation}
+Thus $i=0$ denotes 1, $i=1$ denotes 3, and $i=2$ denotes 5. The bit for $i=0$ is
+cleared explicitly because 1 is not prime.
+
+If $p$ is odd, consecutive odd multiples of $p$ differ by $2p$. Under
+Eq.~\eqref{eq:mapping}, this becomes a stride of exactly $p$ half-indices. This is
+the central simplification of the implementation: the same prime value used in the
+number domain is the step used in the packed index domain. The same relation is
+described in cache-oriented sieve literature \cite{jarai2011}.
+
+\section{Representation and segment geometry}
+
+\Primer{} exposes the constants
+\[
+  \texttt{SEGMENT\_BYTES}=32\cdot1024=32768,
+  \qquad
+  \texttt{SEGMENT\_BITS}=262144.
+\]
+The storage is a vector of 4096 \texttt{u64} words. Each bit represents one odd
+candidate, so one full segment spans 262,144 odd values, corresponding to a numeric
+span of approximately 524,288 consecutive integers.
+
+\begin{table}[ht]
+\centering
+\caption{Geometry of the reusable segment in \Primer{} 0.3.0.}
+\label{tab:geometry}
+\begin{tabularx}{\textwidth}{@{}l r X@{}}
+\toprule
+Quantity & Value & Interpretation \\
+\midrule
+Bytes & 32,768 & Fixed allocation for the active segment \\
+64-bit words & 4,096 & Unit used for fill, masks, and survivor scans \\
+Candidate bits & 262,144 & One bit for each represented odd integer \\
+Integers spanned & about 524,288 & Evens are implicit and therefore consume no bits \\
+Bytes per odd candidate & $1/8$ & Exactly one bit of table storage \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Let $L$ and $H$ be the inclusive half-index bounds of the current segment. The
+local bit index of a global half-index $i$ is $i-L$; its word and bit positions are
+\begin{equation}
+  w=\left\lfloor\frac{i-L}{64}\right\rfloor,
+  \qquad
+  b=(i-L)\bmod 64.
+\end{equation}
+A set bit means ``not yet known composite.'' At the start of each segment, every
+needed word is filled with ones. Marking a composite clears its bit. On the final
+partial segment, a mask clears unused high bits in the last word so they cannot be
+reported as out-of-range primes.
+
+\section{Algorithm}
+
+\subsection{Bootstrap sieve}
+
+The algorithm computes $R=\lfloor\sqrt{N}\rfloor$ and performs a smaller odd-only
+sieve through $R$. This produces the odd base primes $3,5,7,\ldots,R$. Within the
+bootstrap sieve, a candidate prime $p=2i+1$ begins crossing off at $p^2$. Its
+half-index is
+\begin{equation}
+  \frac{p^2-1}{2}
+  =\frac{(2i+1)^2-1}{2}
+  =2i(i+1),
+\end{equation}
+which is exactly the expression used by the implementation.
+
+\subsection{First multiple in a segment}
+
+For an odd base prime $p$, define
+\begin{equation}
+  i_0(p)=\frac{p^2-1}{2}.
+\end{equation}
+This is the first half-index that should be marked for $p$. If $i_0(p)\geq L$, it
+is also the first relevant mark in the segment. Otherwise \Primer{} selects the
+smallest $i\geq L$ satisfying
+\[
+  i\equiv i_0(p)\pmod p.
+\]
+Writing $r=(L-i_0(p))\bmod p$, the selected value is $L$ when $r=0$, and
+$L+p-r$ otherwise. The composite half-indices in the segment are then
+\[
+  i,\ i+p,\ i+2p,\ldots\leq H.
+\]
+Each one corresponds to an odd multiple of $p$ because Eq.~\eqref{eq:mapping}
+turns a half-index increment of $p$ into an integer increment of $2p$.
+
+\subsection{Extracting survivors}
+
+After all base primes have marked the active segment, set bits denote primes. The
+implementation scans words in increasing address order. For each nonzero word $x$,
+\texttt{trailing\_zeros()} identifies the least set bit, and
+\begin{equation}
+  x\leftarrow x\mathbin{\&}(x-1)
+  \label{eq:kernighan}
+\end{equation}
+removes that bit. Repeating Eq.~\eqref{eq:kernighan} visits only survivors rather
+than testing all 64 positions individually. Since segments, words, and bit
+positions are each traversed in increasing order, the output is sorted.
+
+Listing~\ref{lst:core} gives language-neutral pseudocode close to the Rust
+implementation while omitting allocation and boundary boilerplate.
+
+\begin{lstlisting}[language={},caption={Core segmented sieve in half-index coordinates.},label={lst:core}]
+result <- [2]                         // when N >= 2
+base   <- odd primes through floor(sqrt(N))
+
+for each half-index segment [L, H] through floor(N / 2):
+    set all candidate bits in [L, H]
+    clear i = 0 if this segment contains 1
+
+    for each p in base:
+        start <- (p*p - 1) / 2
+        if start < L:
+            r <- (L - start) mod p
+            start <- if r = 0 then L else L + p - r
+        for i <- start, start+p, ... while i <= H:
+            clear local bit i - L
+
+    mask unused bits in the final word
+    append 2*i+1 for every surviving half-index i
+\end{lstlisting}
+
+\section{Correctness}
+
+\begin{lemma}[Marking correspondence]
+For an odd prime $p$, every half-index marked by the sequence
+$i_0(p)+kp$, $k\geq0$, represents an odd composite divisible by $p$; conversely,
+every odd multiple of $p$ not smaller than $p^2$ appears in this sequence.
+\end{lemma}
+
+\begin{proof}
+Using $i_0(p)=(p^2-1)/2$ and Eq.~\eqref{eq:mapping},
+\[
+  n(i_0(p)+kp)=2\left(\frac{p^2-1}{2}+kp\right)+1
+  =p^2+2kp=p(p+2k),
+\]
+which is an odd composite divisible by $p$. Conversely, every odd multiple of $p$
+at least $p^2$ can be written as $p(p+2k)$ for some $k\geq0$, and therefore has
+half-index $i_0(p)+kp$.
+\end{proof}
+
+\begin{lemma}[Segment start]
+The start-index calculation selects the least member of the marking sequence for
+$p$ that lies in $[L,\infty)$.
+\end{lemma}
+
+\begin{proof}
+If $i_0(p)\geq L$, the claim is immediate. Otherwise the implementation adds the
+least nonnegative offset to $L$ that makes the result congruent to $i_0(p)$ modulo
+$p$. Congruence classes repeat every $p$ indices, so no smaller index at or above
+$L$ can belong to the sequence.
+\end{proof}
+
+\begin{theorem}[Correct enumeration]
+For every \texttt{u64} bound $N$, subject to successful memory allocation,
+\texttt{sieve\_primes(N)} returns exactly the primes in $[2,N]$, once each and in
+increasing order.
+\end{theorem}
+
+\begin{proof}
+The explicit value 2 is returned exactly when $N\geq2$. Consider an odd candidate
+$q\leq N$. If $q$ is composite, it has a prime divisor $p\leq\sqrt{q}\leq\sqrt N$.
+That $p$ is in the bootstrap base. If $q<p^2$, then $q$ has a smaller prime factor;
+otherwise the marking-correspondence lemma places $q$ in $p$'s marking sequence.
+The segment-start lemma ensures that the sequence is applied in the unique segment
+containing $q$, so $q$ is cleared.
+
+If $q$ is prime, it is not a multiple of any distinct base prime. Marking for
+$p=q$ would begin at $q^2>q$, so no marking step clears $q$. Thus an odd bit
+survives if and only if it represents a prime. The representation is one-to-one,
+and the ordered traversal of segments, words, and bits establishes uniqueness and
+increasing output order.
+\end{proof}
+
+\section{Complexity and memory accounting}
+
+The classical marking sum is governed by the reciprocals of the primes, yielding
+$\bigO(N\log\log N)$ sieve work. Omitting evens improves constant factors but not
+the asymptotic bound. Segmenting changes the active-table footprint and access
+pattern, not the asymptotic marking complexity \cite{sorenson1990,jarai2011}.
+
+It is important to distinguish four kinds of storage:
+
+\begin{table}[ht]
+\centering
+\caption{Memory components of a call to \texttt{sieve\_primes(N)}.}
+\label{tab:memory}
+\begin{tabularx}{\textwidth}{@{}l l X@{}}
+\toprule
+Component & Asymptotic size & Lifetime and role \\
+\midrule
+Active segment & $32$ KiB & Reused for every main-range segment \\
+Bootstrap bit table & $\bigO(\sqrt N)$ bits & Temporary while sieving through $\sqrt N$ \\
+Base-prime vector & $\bigO(\pi(\sqrt N))$ words & Retained while all main segments are marked \\
+Result vector & $\Theta(\pi(N))$ words & Returned to the caller; normally the dominant allocation \\
+\bottomrule
+\end{tabularx}
+\end{table}
+
+Accordingly, ``32 KiB'' describes the reusable main segment, not constant total
+memory. Version 0.3.0 is a bulk enumerator: returning every prime necessarily costs
+space proportional to $\pi(N)$. The implementation uses the prime-number-theorem
+scale $N/\ln N$, enlarged by 15 percent, only as a capacity heuristic for the
+result vector. This reduces reallocations for ordinary inputs but is not a bound or
+a correctness assumption.
+
+The segment also does not make the full \texttt{u64} domain practically
+enumerable. Although index arithmetic is expressed in \texttt{u64}, the output near
+the maximum representable bound would be astronomically large. Allocation failure
+and running time remain real limits.
+
+\section{Rust implementation}
+
+\subsection{Public API and safe-code boundary}
+
+The library surface is intentionally small:
+
+\begin{lstlisting}[caption={Typical library use.},label={lst:api}]
+use primer::{sieve_primes, SEGMENT_BYTES};
+
+let primes = sieve_primes(1_000_000);
+assert_eq!(SEGMENT_BYTES, 32 * 1024);
+assert_eq!(primes.len(), 78_498);
+assert_eq!(primes.last(), Some(&999_983));
+\end{lstlisting}
+
+The compatibility function \texttt{segmented\_sieve} delegates directly to
+\texttt{sieve\_primes}. The crate-level attribute \texttt{\#![forbid(unsafe\_code)]}
+makes the safe-code requirement mechanically enforceable. The implementation uses
+only the Rust standard library and declares no third-party runtime dependencies
+\cite{primer030}.
+
+The package and import names differ by design. Users add the package
+\texttt{primer-sieve}; application code then imports \texttt{primer}. This is
+normal Cargo behavior when metadata declares the library name explicitly.
+
+\subsection{Boundary-safe integer square root}
+
+The bootstrap limit must be $\lfloor\sqrt N\rfloor$. \Primer{} begins with a
+floating-point square-root estimate, converts it to \texttt{u64}, and corrects the
+estimate in both directions. The correction compares $e$ with $N/e$ rather than
+forming $e^2$, preventing overflow during validation. Tests include perfect
+squares, adjacent nonsquares, $2^{52}$, and \texttt{u64::MAX}.
+
+The later product $p^2$ is safe for a base prime $p\leq
+\lfloor\sqrt{\texttt{u64::MAX}}\rfloor=4{,}294{,}967{,}295$; its square still fits
+in \texttt{u64}. Half-index arithmetic remains in \texttt{u64} until an index is
+known to be local to the 32 KiB segment and is therefore safe to convert to
+\texttt{usize}.
+
+\subsection{Command-line interface}
+
+The binary accepts an optional inclusive limit, defaulting to 500,000. Decimal
+commas and underscores are removed before parsing, so both
+\texttt{primer 50,000,000} and \texttt{primer 50\_000\_000} are accepted. The CLI
+reports the count, elapsed wall-clock duration, segment size, result-vector
+capacity, and first and last ten primes. Invalid input or an extra positional
+argument produces a usage error and exit status 2. Help and version flags are
+implemented without an argument-parsing dependency.
+
+This presentation also avoids a common category error: the CLI labels the 32 KiB
+allocation as the ``reusable segment'' and separately reports the result-vector
+capacity. It does not present the segment size as total process memory.
+
+\section{Verification and release engineering}
+
+The v0.3.0 source contains 17 automated tests: nine library unit tests, three public
+API integration tests, and five CLI integration tests. They cover:
+
+\begin{itemize}[leftmargin=1.5em]
+  \item limits below 2 and the special treatment of 2;
+  \item known prime sets and counts through $10^6$;
+  \item comparison with a simple reference sieve for every limit through 512 and
+        several larger representative limits;
+  \item a boundary crossing beyond one complete segment;
+  \item the compatibility alias and public segment constants;
+  \item integer-square-root boundaries including \texttt{u64::MAX}; and
+  \item CLI version, formatted input, empty output, malformed input, and extra
+        argument behavior.
+\end{itemize}
+
+For this manuscript, the canonical v0.3.0 package was built and all 17 tests were
+run successfully on a stable Rust toolchain. The repository's continuous-
+integration definition additionally exercises Linux, Windows, and macOS; tests the
+declared minimum supported Rust version 1.70.0; checks formatting and Clippy with
+warnings denied; builds documentation with warnings denied; verifies the exact
+package-file list; and builds the Cargo archive. The tagged GitHub release provides
+the \texttt{.crate} artifact and a SHA-256 checksum \cite{primerrelease}.
+
+The test evidence supports functional correctness for the stated cases and the
+proof covers the general marking logic. It should not be confused with exhaustive
+testing of every \texttt{u64} input, formal verification of the Rust program, or a
+performance comparison against other sieve implementations.
+
+\section{Engineering trade-offs}
+
+\subsection{What the design gains}
+
+Odd-only packing halves the candidate population and reduces each remaining flag to
+one bit. Segmentation makes the main working table independent of $N$ and repeatedly
+reuses the same contiguous allocation. Word-wise survivor extraction avoids a
+branching test for every represented candidate after marking. The source remains
+small, dependency-free, and free of unsafe blocks, which supports auditability and
+portable compilation.
+
+\subsection{What the design deliberately does not do}
+
+\Primer{} 0.3.0 is not a primality prover, factorization toolkit, prime-count-only
+engine, or cryptographic prime generator. Its deterministic consecutive output
+must not be treated as secret key material. It does not use a wheel beyond parity,
+parallel segment processing, SIMD intrinsics, bucket sieving for very large base
+primes, or processor-specific compilation flags. The release automation does not
+force \texttt{target-cpu=native}; target-specific optimization remains a consumer
+choice.
+
+The vector-returning API is convenient but ultimately dominates memory for large
+inputs. An iterator or callback interface could bound output retention, although
+the state and lifetime design would be more involved. Likewise, a configurable
+segment size could improve tuning on particular processors at the cost of a less
+stable and less easily explained memory model.
+
+\section{Directions for future work}
+
+Several extensions are natural:
+
+\begin{enumerate}[leftmargin=1.7em]
+  \item a streaming iterator or callback API that does not retain all output;
+  \item a count-only mode for computing $\pi(N)$ without materializing each prime;
+  \item benchmark suites with pinned hardware, compiler versions, target features,
+        warm-up policy, and comparison implementations;
+  \item configurable or empirically selected segment sizes;
+  \item wheel compression beyond parity and specialized treatment of large base
+        primes; and
+  \item optional parallel processing with deterministic ordered output.
+\end{enumerate}
+
+Any such change should preserve the distinction between mathematical correctness,
+asymptotic cost, and measured performance. In particular, optimization claims
+should be accompanied by reproducible data rather than inferred from low-level
+techniques alone.
+
+\section{Conclusion}
+
+\Primer{} demonstrates how a classical algorithm can be expressed as a compact,
+modern systems library without obscuring its mathematics. The half-index mapping
+$n=2i+1$ makes odd-only storage and composite strides transparent; segmentation
+confines the active table to 32 KiB; word operations enumerate survivors
+efficiently; and safe Rust supplies an explicit public interface and strong
+tooling. The implementation does not change the Sieve of Eratosthenes' asymptotic
+complexity. Its contribution is engineering clarity: a small release whose index
+arithmetic, memory model, boundary handling, tests, packaging, and limitations can
+all be inspected directly.
+
+\section*{Availability and reproducibility}
+
+The source corresponding to this paper is the \texttt{v0.3.0} tag at
+\url{https://github.com/whisprer/primer}. The Cargo package is available at
+\url{https://crates.io/crates/primer-sieve}, generated API documentation at
+\url{https://docs.rs/primer-sieve/0.3.0/primer/}, and the project website at
+\url{https://primercrate.rs/}. A minimal reproduction is:
+
+\begin{lstlisting}[language={},caption={Install and run the released CLI.}]
+cargo install primer-sieve --version 0.3.0
+primer 1_000_000
+\end{lstlisting}
+
+\section*{Acknowledgments and generative-AI disclosure}
+
+OpenAI Codex, powered by GPT-5, was used under the author's direction to inspect
+the released source, organize the technical argument, assist with mathematical and
+code exposition, draft and revise prose, prepare the LaTeX manuscript, and perform
+consistency and presentation checks. In accordance with arXiv's policy on
+generative-AI language tools, Codex is acknowledged as a tool rather than listed as
+an author \cite{arxivpolicy}. Claudia G. Petersen reviewed and approved the
+manuscript and accepts full responsibility for its contents, including its claims,
+references, and any remaining errors.
+
+\begin{thebibliography}{99}
+
+\bibitem{bays1977}
+C. Bays and R. H. Hudson,
+``The segmented sieve of Eratosthenes and primes in arithmetic progressions to
+$10^{12}$,''
+\emph{BIT Numerical Mathematics}, vol. 17, no. 2, pp. 121--127, 1977.
+\href{https://doi.org/10.1007/BF01932283}{doi:10.1007/BF01932283}.
+
+\bibitem{sorenson1990}
+J. Sorenson,
+\emph{An Introduction to Prime Number Sieves},
+Computer Sciences Technical Report 909, University of Wisconsin--Madison, 1990.
+\url{https://digital.library.wisc.edu/1793/59248}.
+
+\bibitem{jarai2011}
+A. J\'arai and E. Vatai,
+``Cache optimized linear sieve,''
+\emph{Acta Universitatis Sapientiae, Informatica}, vol. 3, no. 2,
+pp. 205--223, 2011.
+\url{https://acta.sapientia.ro/content/docs/cache-optimized-linear-sieve.pdf}.
+
+\bibitem{primer030}
+C. G. Petersen,
+\emph{Primer: cache-aware prime enumeration with a bit-packed segmented sieve},
+source code, version 0.3.0, 2026.
+\url{https://github.com/whisprer/primer/tree/v0.3.0}.
+
+\bibitem{primerrelease}
+C. G. Petersen,
+``Primer v0.3.0,'' GitHub release, Sept. 2026.
+\url{https://github.com/whisprer/primer/releases/tag/v0.3.0}.
+
+\bibitem{cratesio}
+Rust Foundation,
+``primer-sieve 0.3.0,'' \emph{crates.io: The Rust community's crate registry},
+2026. \url{https://crates.io/crates/primer-sieve}.
+
+\bibitem{arxivpolicy}
+arXiv,
+``Policy for authors' use of generative AI language tools,''
+\emph{arXiv Content Moderation Policy}, accessed Sept. 9, 2026.
+\url{https://info.arxiv.org/help/moderation/index.html#policy-for-authors-use-of-generative-ai-language-tools}.
+
+\end{thebibliography}
+
+\end{document}
